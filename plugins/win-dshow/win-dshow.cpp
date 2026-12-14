@@ -1,4 +1,5 @@
 #include <objbase.h>
+#include <cfgmgr32.h>
 
 #include <obs-module.h>
 #include <obs.hpp>
@@ -19,12 +20,6 @@
 #include <set>
 #include <string>
 #include <vector>
-
-/*
- * TODO:
- *   - handle disconnections and reconnections
- *   - if device not present, wait for device to be plugged in
- */
 
 #undef min
 #undef max
@@ -183,6 +178,8 @@ enum class Action {
 };
 
 static DWORD CALLBACK DShowThread(LPVOID ptr);
+static DWORD CALLBACK DeviceNotificationCallback(HCMNOTIFICATION notification, PVOID context, CM_NOTIFY_ACTION action,
+						 PCM_NOTIFY_EVENT_DATA eventData, DWORD eventDataSize);
 
 static BOOL CALLBACK CloseDShowDialogs(HWND window, LPARAM)
 {
@@ -219,6 +216,13 @@ struct DShowInput {
 	WinHandle thread;
 	CriticalSection mutex;
 	vector<Action> actions;
+
+	/* Restarts capture when the device comes back after being unplugged
+	 * (or after OBS started without it). devicePath is guarded by mutex. */
+	HCMNOTIFICATION deviceNotification = nullptr;
+	wstring devicePath;
+
+	void OnDeviceInterfaceArrived(const wchar_t *symbolicLink);
 
 	inline void QueueAction(Action action)
 	{
@@ -262,6 +266,17 @@ struct DShowInput {
 
 		deactivateWhenNotShowing = obs_data_get_bool(settings, DEACTIVATE_WNS);
 
+		CM_NOTIFY_FILTER filter = {};
+		filter.cbSize = sizeof(filter);
+		filter.Flags = CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES;
+		filter.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE;
+		if (CM_Register_Notification(&filter, this, DeviceNotificationCallback, &deviceNotification) !=
+		    CR_SUCCESS) {
+			deviceNotification = nullptr;
+			blog(LOG_WARNING, "%s: Could not watch for the device being reconnected",
+			     obs_source_get_name(source));
+		}
+
 		if (obs_data_get_bool(settings, "active")) {
 			bool showing = obs_source_showing(source);
 			if (!deactivateWhenNotShowing || showing) {
@@ -274,6 +289,11 @@ struct DShowInput {
 
 	inline ~DShowInput()
 	{
+		/* Waits for a running callback, so none can queue an action after this. */
+		if (deviceNotification) {
+			CM_Unregister_Notification(deviceNotification);
+		}
+
 		{
 			CriticalScope scope(mutex);
 			actions.resize(1);
@@ -529,6 +549,49 @@ void DShowInput::OnEncodedVideoData(enum AVCodecID id, unsigned char *data, size
 void DShowInput::OnReactivate()
 {
 	SetActive(true);
+}
+
+/* A DirectShow device path is the device interface's symbolic link followed
+ * by a reference string, e.g. "\\?\usb#vid_...#{65e8773d-...}\global". */
+static bool IsSameDevice(const wstring &devicePath, const wchar_t *symbolicLink)
+{
+	const size_t length = wcslen(symbolicLink);
+	if (!length || devicePath.size() < length || _wcsnicmp(devicePath.c_str(), symbolicLink, length) != 0) {
+		return false;
+	}
+	return devicePath.size() == length || devicePath[length] == L'\\';
+}
+
+void DShowInput::OnDeviceInterfaceArrived(const wchar_t *symbolicLink)
+{
+	{
+		CriticalScope scope(mutex);
+		if (devicePath.empty() || !IsSameDevice(devicePath, symbolicLink)) {
+			return;
+		}
+	}
+
+	/* Same conditions under which the source would be capturing. */
+	if (!active || (deactivateWhenNotShowing && !obs_source_showing(source))) {
+		return;
+	}
+
+	blog(LOG_INFO, "%s: Device reconnected, restarting capture", obs_source_get_name(source));
+	QueueAction(Action::Activate);
+}
+
+/* Runs on a system thread: only look at the event and queue work. */
+static DWORD CALLBACK DeviceNotificationCallback(HCMNOTIFICATION, PVOID context, CM_NOTIFY_ACTION action,
+						 PCM_NOTIFY_EVENT_DATA eventData, DWORD eventDataSize)
+{
+	if (action != CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL || !eventData ||
+	    eventDataSize < sizeof(CM_NOTIFY_EVENT_DATA) ||
+	    eventData->FilterType != CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE) {
+		return ERROR_SUCCESS;
+	}
+
+	reinterpret_cast<DShowInput *>(context)->OnDeviceInterfaceArrived(eventData->u.DeviceInterface.SymbolicLink);
+	return ERROR_SUCCESS;
 }
 
 void DShowInput::OnVideoData(const VideoConfig &config, unsigned char *data, size_t size, long long startTime,
@@ -897,6 +960,13 @@ bool DShowInput::UpdateVideoConfig(obs_data_t *settings)
 	if (!DecodeDeviceId(id, video_device_id.c_str())) {
 		blog(LOG_WARNING, "%s: DecodeDeviceId failed", obs_source_get_name(source));
 		return false;
+	}
+
+	/* Before looking the device up: if it's unplugged now, its return
+	 * restarts capture. */
+	{
+		CriticalScope scope(mutex);
+		devicePath = id.path;
 	}
 
 	PropertiesData data;

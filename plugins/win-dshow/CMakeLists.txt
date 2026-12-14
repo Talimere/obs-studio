@@ -40,6 +40,7 @@ target_link_libraries(
     OBS::winhandle
     FFmpeg::avcodec
     FFmpeg::avutil
+    cfgmgr32
     strmiids
     winmm
 )
